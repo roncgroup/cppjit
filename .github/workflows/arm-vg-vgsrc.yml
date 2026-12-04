@@ -29,7 +29,8 @@ jobs:
       matrix:
         patch:
           - 'stock'
-          - 'cmpltu-arm64'
+          - 'add-only'
+          - 'amd64-mirror'
     name: "valgrind=${{ matrix.patch }}"
     steps:
       - name: Checkout CppJIT
@@ -60,17 +61,29 @@ jobs:
           curl -sSL https://sourceware.org/pub/valgrind/valgrind-3.28.0.tar.bz2 -o vg.tar.bz2
           tar xf vg.tar.bz2
           cd valgrind-3.28.0
-          if [ "${{ matrix.patch }}" = "cmpltu-arm64" ]; then
-            # The EdcAUTO VGA_arm64 block omits dl_CmpLTU_CmpLEU, which x86 and
-            # amd64 both set for llvm/llvm-project#194147. Insert it at the end
-            # of the arm64 block, right before the 32-bit-arm elif.
-            sed -i '/elif defined(VGA_arm)$/i\      mce.dlbo.dl_CmpLTU_CmpLEU   = DLexpensive;' memcheck/mc_translate.c
-            n=$(grep -c 'dl_CmpLTU_CmpLEU   = DLexpensive;' memcheck/mc_translate.c)
-            echo "dl_CmpLTU_CmpLEU=DLexpensive count: $n (expect 3)"
-            test "$n" = "3"
-            echo "--- VGA_arm64 block after patch ---"
-            grep -n -A6 "defined(VGA_arm64)" memcheck/mc_translate.c | head -10
-          fi
+          # The EdcAUTO VGA_arm64 block sets only the CmpEQ32/64 expensive
+          # rules. amd64 additionally sets the Add rules (for LLVM's
+          # bitfield-insert adds), CmpEQ16, and CmpLTU. Insert extra lines at
+          # the end of the arm64 block, right before the 32-bit-arm elif.
+          A='/elif defined(VGA_arm)$/i\'
+          F=memcheck/mc_translate.c
+          case "${{ matrix.patch }}" in
+            stock)
+              echo "no patch (control)"
+              ;;
+            add-only)
+              sed -i "${A}      mce.dlbo.dl_Add32           = DLexpensive;" "$F"
+              sed -i "${A}      mce.dlbo.dl_Add64           = DLauto;" "$F"
+              ;;
+            amd64-mirror)
+              sed -i "${A}      mce.dlbo.dl_Add32           = DLexpensive;" "$F"
+              sed -i "${A}      mce.dlbo.dl_Add64           = DLauto;" "$F"
+              sed -i "${A}      mce.dlbo.dl_CmpEQ16_CmpNE16 = DLexpensive;" "$F"
+              sed -i "${A}      mce.dlbo.dl_CmpLTU_CmpLEU   = DLexpensive;" "$F"
+              ;;
+          esac
+          echo "--- VGA_arm64 block ---"
+          grep -n -A8 "defined(VGA_arm64)" "$F" | head -12
           ./configure --prefix="$HOME/vg" >/tmp/vg-configure.log 2>&1 || { tail -40 /tmp/vg-configure.log; exit 1; }
           make -j"$(nproc)" >/tmp/vg-make.log 2>&1 || { tail -60 /tmp/vg-make.log; exit 1; }
           make install >/tmp/vg-install.log 2>&1 || { tail -40 /tmp/vg-install.log; exit 1; }
