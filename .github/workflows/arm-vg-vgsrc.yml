@@ -1,0 +1,128 @@
+name: arm-vg-vgsrc
+
+# Proof workflow for the aarch64 llvm/llvm-project#194147 valgrind fix.
+# Builds valgrind 3.28.0 from source twice on arm: stock, and with a single
+# line added to the EdcAUTO VGA_arm64 block of memcheck/mc_translate.c
+#   mce.dlbo.dl_CmpLTU_CmpLEU = DLexpensive;
+# which x86/amd64 already set but arm64 omits. Everything else is identical,
+# so a context delta between the two cells isolates that one line. Experiment
+# repo only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cppjit-ref:
+        description: 'cppjit ref to build'
+        default: 'main'
+      cppinterop-ref:
+        description: 'CppInterOp ref (empty = composite default)'
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  vgsrc:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        patch:
+          - 'stock'
+          - 'cmpltu-arm64'
+    name: "valgrind=${{ matrix.patch }}"
+    steps:
+      - name: Checkout CppJIT
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.cppjit-ref }}
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ git libedit-dev libeigen3-dev libboost-dev
+          sudo apt-get install -y libc6-dbg
+          sudo apt-get install -y build-essential automake autoconf libtool pkg-config bzip2
+
+      - name: Build valgrind 3.28.0 from source (${{ matrix.patch }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSL https://sourceware.org/pub/valgrind/valgrind-3.28.0.tar.bz2 -o vg.tar.bz2
+          tar xf vg.tar.bz2
+          cd valgrind-3.28.0
+          if [ "${{ matrix.patch }}" = "cmpltu-arm64" ]; then
+            python3 -I - <<'PY'
+p = "memcheck/mc_translate.c"
+s = open(p).read().splitlines(keepends=True)
+out = []
+i = 0
+done = False
+ins = (
+    "      // clang lowers a `bitfield != 0` test that shares a storage word\n"
+    "      // with never-written bits to `word >=u 1<<k` on aarch64 as well,\n"
+    "      // so the cheap rule taints the branch (llvm/llvm-project#194147).\n"
+    "      // The extremal rule is exact.\n"
+    "      mce.dlbo.dl_CmpLTU_CmpLEU   = DLexpensive;\n"
+)
+while i < len(s):
+    out.append(s[i])
+    if (not done) and s[i].lstrip().startswith("#") and "defined(VGA_arm64)" in s[i]:
+        j = i + 1
+        while j < len(s) and not (s[j].lstrip().startswith("#")
+                                  and ("elif" in s[j] or "endif" in s[j])):
+            out.append(s[j]); j += 1
+        out.append(ins)
+        i = j - 1
+        done = True
+    i += 1
+assert done, "VGA_arm64 block not found"
+text = "".join(out)
+assert "dl_CmpLTU_CmpLEU   = DLexpensive;" in text
+open(p, "w").write(text)
+print("patched VGA_arm64 block")
+PY
+            echo "--- VGA_arm64 block after patch ---"
+            grep -n -A7 "defined(VGA_arm64)" memcheck/mc_translate.c | head -14
+          fi
+          ./configure --prefix="$HOME/vg" >/tmp/vg-configure.log 2>&1 || { tail -40 /tmp/vg-configure.log; exit 1; }
+          make -j"$(nproc)" >/tmp/vg-make.log 2>&1 || { tail -60 /tmp/vg-make.log; exit 1; }
+          make install >/tmp/vg-install.log 2>&1 || { tail -40 /tmp/vg-install.log; exit 1; }
+          "$HOME/vg/bin/valgrind" --version
+
+      - name: Add built valgrind to PATH
+        shell: bash
+        run: echo "$HOME/vg/bin" >> "$GITHUB_PATH"
+
+      - name: Record valgrind in use
+        shell: bash
+        run: |
+          command -v valgrind
+          valgrind --version
+
+      - name: Setup LLVM 23
+        uses: compiler-research/ci-workflows/actions/setup-llvm@main
+        with:
+          version: '23'
+          os: ubuntu-24.04-arm
+          flavor: ''
+          flavor-version: ''
+
+      - name: Build and test
+        uses: compiler-research/ci-workflows/actions/build-and-test-cppjit@main
+        with:
+          cppinterop-ref: ${{ inputs.cppinterop-ref }}
+          cxx-standard: '20'
+          llvm-version: '23'
+          valgrind: true
+          run-xfail-crashing-tests: true
+          cling: false
