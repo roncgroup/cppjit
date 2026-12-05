@@ -1,0 +1,70 @@
+name: arm-vg-regtest
+
+# Soundness gate for the aarch64 Add-rule fix: build valgrind 3.28.0 on arm
+# stock vs patched (the 2 Add lines added to the EdcAUTO VGA_arm64 block) and
+# run valgrind's own regression suite in each. A patched cell whose
+# memcheck failure set does not grow versus stock shows the change introduces
+# no test regressions on real aarch64. Experiment repo only.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  regtest:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        patch:
+          - 'stock'
+          - 'patched'
+    name: "regtest=${{ matrix.patch }}"
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential automake autoconf libtool pkg-config bzip2 gdb \
+            libc6-dbg g++ gcc
+
+      - name: Build valgrind 3.28.0 (${{ matrix.patch }}) and run regtest
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSL https://sourceware.org/pub/valgrind/valgrind-3.28.0.tar.bz2 -o vg.tar.bz2
+          tar xf vg.tar.bz2
+          cd valgrind-3.28.0
+          A='/elif defined(VGA_arm)$/i\'
+          F=memcheck/mc_translate.c
+          if [ "${{ matrix.patch }}" = "patched" ]; then
+            sed -i "${A}      mce.dlbo.dl_Add32           = DLexpensive;" "$F"
+            sed -i "${A}      mce.dlbo.dl_Add64           = DLauto;" "$F"
+          fi
+          echo "--- VGA_arm64 block as built ---"
+          grep -n -A9 "defined(VGA_arm64)" "$F" | head -14
+          ./configure >/tmp/cfg.log 2>&1 || { tail -40 /tmp/cfg.log; exit 1; }
+          make -j"$(nproc)" >/tmp/make.log 2>&1 || { tail -80 /tmp/make.log; exit 1; }
+          echo "=== make regtest ==="
+          make regtest >/tmp/regtest.log 2>&1 || true
+          echo "========== FULL REGTEST TAIL (summary) =========="
+          tail -40 /tmp/regtest.log
+          echo "========== MEMCHECK test results =========="
+          grep -aE "^(memcheck|== )" /tmp/regtest.log || true
+          echo "========== ALL failure lines (stderr/stdout) =========="
+          grep -aE "stderr|stdout|FAIL|failed" /tmp/regtest.log | grep -avE "^make" || true
+          echo "========== SUMMARY LINE =========="
+          grep -aE "tests, .* failures" /tmp/regtest.log || true
+
+      - name: Upload regtest log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regtest-${{ matrix.patch }}
+          path: /tmp/regtest.log
+          if-no-files-found: warn
